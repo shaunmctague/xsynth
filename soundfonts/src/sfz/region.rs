@@ -83,6 +83,14 @@ pub(crate) struct RegionParamsBuilder {
     loop_mode: LoopMode,
     loop_start: u32,
     loop_end: u32,
+    /// MOVE FORK / 2026-12-15: whether `loop_mode` / `loop_start` /
+    /// `loop_end` were written anywhere in this region's header stack.
+    /// Inherited through the stack like the values themselves, so a
+    /// `<group>` setting counts as explicit for its regions. Unset values
+    /// default to the loop embedded in the sample file (SFZ spec).
+    loop_mode_set: bool,
+    loop_start_set: bool,
+    loop_end_set: bool,
     /// MOVE FORK / Phase 8: SFZ `loop_crossfade=` in seconds. Converted
     /// to frame count downstream.
     loop_crossfade: f32,
@@ -232,6 +240,9 @@ impl Default for RegionParamsBuilder {
             loop_mode: LoopMode::NoLoop,
             loop_start: 0,
             loop_end: 0,
+            loop_mode_set: false,
+            loop_start_set: false,
+            loop_end_set: false,
             loop_crossfade: 0.0,
             amp_lfo_freq: 0.0,
             amp_lfo_depth: 0.0,
@@ -317,9 +328,18 @@ impl RegionParamsBuilder {
             SfzOpcode::Pan(val) => self.pan = val,
             SfzOpcode::Volume(val) => self.volume = val,
             SfzOpcode::Sample(val) => self.sample = Some(val),
-            SfzOpcode::LoopMode(val) => self.loop_mode = val,
-            SfzOpcode::LoopStart(val) => self.loop_start = val,
-            SfzOpcode::LoopEnd(val) => self.loop_end = val,
+            SfzOpcode::LoopMode(val) => {
+                self.loop_mode = val;
+                self.loop_mode_set = true;
+            }
+            SfzOpcode::LoopStart(val) => {
+                self.loop_start = val;
+                self.loop_start_set = true;
+            }
+            SfzOpcode::LoopEnd(val) => {
+                self.loop_end = val;
+                self.loop_end_set = true;
+            }
             SfzOpcode::LoopCrossfade(val) => self.loop_crossfade = val,
             SfzOpcode::AmpLfoFreq(val) => self.amp_lfo_freq = val,
             SfzOpcode::AmpLfoDepth(val) => self.amp_lfo_depth = val,
@@ -626,6 +646,9 @@ impl RegionParamsBuilder {
             loop_mode: self.loop_mode,
             loop_start: self.loop_start,
             loop_end: self.loop_end,
+            loop_mode_set: self.loop_mode_set,
+            loop_start_set: self.loop_start_set,
+            loop_end_set: self.loop_end_set,
             loop_crossfade: self.loop_crossfade,
             amp_lfo_freq: self.amp_lfo_freq,
             amp_lfo_depth: self.amp_lfo_depth,
@@ -721,6 +744,14 @@ pub struct RegionParams {
     pub loop_mode: LoopMode,
     pub loop_start: u32,
     pub loop_end: u32,
+    /// MOVE FORK / 2026-12-15: true when the SFZ (this region or any
+    /// header above it) wrote `loop_mode` / `loop_start` / `loop_end`.
+    /// `loop_mode` / `loop_start` / `loop_end` above hold the parser
+    /// defaults otherwise. Use `resolve_loop` to apply the sample file's
+    /// embedded loop to whichever of them were left unset.
+    pub loop_mode_set: bool,
+    pub loop_start_set: bool,
+    pub loop_end_set: bool,
     /// MOVE FORK / Phase 8: loop crossfade duration in seconds.
     pub loop_crossfade: f32,
     /// MOVE FORK / Phase 11: amp LFO (sine tremolo). Zero freq /
@@ -837,6 +868,84 @@ pub struct RegionParams {
     pub sw_default: Option<i8>,
     pub sw_lokey: Option<i8>,
     pub sw_hikey: Option<i8>,
+}
+
+/// MOVE FORK / 2026-12-15: a region's loop after the SFZ spec defaults
+/// for the sample's embedded loop are applied. Points are in source-
+/// sample frames, `end` inclusive, same as SFZ `loop_end`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedLoop {
+    pub mode: LoopMode,
+    pub start: u32,
+    pub end: u32,
+    /// True when the mode or either point came from the embedded loop.
+    /// False means the region resolves exactly as it did before embedded
+    /// loops were read: `(loop_mode, loop_start, loop_end)` verbatim.
+    pub from_embedded: bool,
+}
+
+impl RegionParams {
+    /// MOVE FORK / 2026-12-15: whether `resolve_loop` could use an
+    /// embedded loop for this region. Lets the loader skip reading loop
+    /// metadata for samples no region would take it from.
+    pub fn wants_embedded_loop(&self) -> bool {
+        if self.loop_mode_set {
+            // An explicit loop mode with both points explicit has nothing
+            // left to default; no_loop / one_shot never loop.
+            matches!(self.loop_mode, LoopMode::LoopContinuous | LoopMode::LoopSustain)
+                && !(self.loop_start_set && self.loop_end_set)
+        } else {
+            // A release-trigger region without a loop mode keeps playing
+            // its sample once. sfizz's intent for these is one_shot, and
+            // a looping release voice in xsynth never gets a note-off, so
+            // it would hold until stolen.
+            self.trigger != TriggerType::Release
+        }
+    }
+
+    /// MOVE FORK / 2026-12-15: apply the SFZ spec's loop defaults.
+    ///
+    /// `embedded` is the sample file's first loop `(start, end)` in
+    /// source frames, end inclusive, already validated (start < end,
+    /// inside the sample). The spec, as sfizz implements it:
+    ///   - `loop_mode` unset defaults to `loop_continuous` when the
+    ///     sample has a loop, `no_loop` otherwise;
+    ///   - `loop_start` / `loop_end` unset default to the sample's loop.
+    /// Anything the SFZ sets (inherited headers included) wins, so an
+    /// explicit `no_loop` / `one_shot` turns the embedded loop off.
+    /// `loop_start` / `loop_end` set without a mode loop only when the
+    /// sample has a loop of its own (sfizz: `loop_mode` stays unset,
+    /// i.e. no_loop, unless the file has a loop).
+    pub fn resolve_loop(&self, embedded: Option<(u32, u32)>) -> ResolvedLoop {
+        let legacy = ResolvedLoop {
+            mode: self.loop_mode,
+            start: self.loop_start,
+            end: self.loop_end,
+            from_embedded: false,
+        };
+        let Some((emb_start, emb_end)) = embedded else {
+            return legacy;
+        };
+        if !self.wants_embedded_loop() {
+            return legacy;
+        }
+        let mode = if self.loop_mode_set {
+            self.loop_mode
+        } else {
+            LoopMode::LoopContinuous
+        };
+        let start = if self.loop_start_set { self.loop_start } else { emb_start };
+        let end = if self.loop_end_set { self.loop_end } else { emb_end };
+        // A mix of an explicit point and an embedded one can cross over;
+        // such a loop can't play, so the region doesn't loop.
+        let mode = if start < end { mode } else { LoopMode::NoLoop };
+        ResolvedLoop {
+            mode,
+            start,
+            end,
+            from_embedded: true,
+        }
+    }
 }
 
 /// MOVE FORK / 2026-05-19: xfin amplitude factor at CC value `cc` for a

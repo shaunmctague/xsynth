@@ -29,6 +29,7 @@ pub use xsynth_soundfonts::{sf2::Sf2ParseError, sfz::SfzParseError};
 
 mod audio;
 mod config;
+mod sample_loop;
 mod sample_storage;
 #[cfg(unix)]
 mod streaming;
@@ -595,8 +596,27 @@ impl SampleSoundfont {
         let mut heap_samples: HashMap<_, (Arc<[Arc<SampleStorage>]>, u32)> =
             HashMap::with_capacity(total_samples_count);
 
+        // MOVE FORK / 2026-12-15: loops embedded in the sample files
+        // (WAV `smpl`, FLAC `riff`/`smpl` or Vorbis LOOP_* tags), read
+        // once per sample here and never on the audio thread. Only for
+        // samples some region could take a loop default from -- files
+        // whose regions all set their loop explicitly aren't opened
+        // again. Read from the original file even when audio comes from
+        // an `.x44c` cache.
+        let wants_embedded_loop: HashSet<_> = regions
+            .iter()
+            .filter(|r| r.wants_embedded_loop())
+            .map(sample_cache_from_region_params)
+            .collect();
+        let mut embedded_loops: HashMap<_, (u32, u32)> = HashMap::new();
+
         for params in unique_sample_params.iter() {
             check_cancel()?;
+            if wants_embedded_loop.contains(params) {
+                if let Some(lp) = sample_loop::read_embedded_loop(&params.path) {
+                    embedded_loops.insert(params.clone(), lp);
+                }
+            }
             #[cfg(unix)]
             {
                 let (source, rate) =
@@ -639,6 +659,32 @@ impl SampleSoundfont {
             }
         }
 
+        // MOVE FORK / 2026-12-15: SFZ spec loop defaults. Fill the loop
+        // values each region left unset from its sample's embedded loop
+        // (RegionParams::resolve_loop), then convert to the frames the
+        // voice indexes (region_loop_frames). One entry per region, in
+        // `regions` order; read by the head sizing and by LoopParams.
+        let region_loops: Vec<RegionLoopFrames> = regions
+            .iter()
+            .map(|region| {
+                let key = sample_cache_from_region_params(region);
+                let resolved = region.resolve_loop(embedded_loops.get(&key).copied());
+                // (source rate, rate of the voice's buffer, its length).
+                #[cfg(unix)]
+                let (src_rate, data_rate, frames) = sources
+                    .get(&key)
+                    .map(|(s, r)| (*r, s.data_rate, Some(s.frames)))
+                    .unwrap_or((stream_params.sample_rate, stream_params.sample_rate, None));
+                // Heap samples are resampled to the output rate at load.
+                #[cfg(not(unix))]
+                let (src_rate, data_rate, frames) = heap_samples
+                    .get(&key)
+                    .map(|(a, r)| (*r, stream_params.sample_rate, a.first().map(|c| c.len())))
+                    .unwrap_or((stream_params.sample_rate, stream_params.sample_rate, None));
+                region_loop_frames(&resolved, src_rate, data_rate, frames, stream_params.sample_rate)
+            })
+            .collect();
+
         // Phase B (unix only): pre-load per-(sample, region.offset)
         // head buffers. SFZ regions can carry an `offset=N` opcode that
         // skips N frames of the source file. Voices reading at file
@@ -655,7 +701,7 @@ impl SampleSoundfont {
             // exceeds RING_FRAMES) always hit the always-resident head
             // and never the bounded ring.
             let mut head_lens: HashMap<_, usize> = HashMap::new();
-            for region in &regions {
+            for (region, region_loop) in regions.iter().zip(region_loops.iter()) {
                 let key = sample_cache_from_region_params(region);
                 // MOVE FORK / 2026-05-17 (day 3): offset is expressed in
                 // source-rate frames (SFZ spec). Convert to the ring's
@@ -686,15 +732,13 @@ impl SampleSoundfont {
                 // load.
                 const LOOP_HEAD_MAX_FRAMES: usize = 176400; // ~4 s @ 44.1k
                 let mut needed = streaming::HEAD_FRAMES;
-                let region_loops = region.loop_start != region.loop_end
-                    && matches!(region.loop_mode,
-                        LoopMode::LoopContinuous | LoopMode::LoopSustain);
+                // MOVE FORK / 2026-12-15: the region's resolved loop, so a
+                // loop taken from the sample file extends the head too.
+                // For SFZ-set loops this is the same mode + end as before.
+                let region_loops = matches!(region_loop.mode,
+                    LoopMode::LoopContinuous | LoopMode::LoopSustain);
                 if region_loops {
-                    let loop_end_target = convert_sample_index(
-                        region.loop_end,
-                        src_rate,
-                        stream_params.sample_rate,
-                    ) as usize;
+                    let loop_end_target = region_loop.end as usize;
                     if loop_end_target > target_offset as usize {
                         let span = loop_end_target - target_offset as usize + 1;
                         let capped = span.min(LOOP_HEAD_MAX_FRAMES);
@@ -766,7 +810,7 @@ impl SampleSoundfont {
         }
 
         // Write region params
-        for region in regions {
+        for (region, region_loop) in regions.into_iter().zip(region_loops.into_iter()) {
             let params = sample_cache_from_region_params(&region);
 
             // Key value -1 is used for CC triggered regions which are not supported by XSynth
@@ -889,27 +933,18 @@ impl SampleSoundfont {
                     #[cfg(not(unix))]
                     let sample_rate = heap_samples[&params].1;
 
+                    // MOVE FORK / 2026-12-15: mode and points come from
+                    // region_loops (SFZ values, defaulted from the sample's
+                    // embedded loop where the SFZ leaves them unset).
                     let loop_params = LoopParams {
-                        mode: if region.loop_start == region.loop_end {
-                            LoopMode::NoLoop
-                        } else {
-                            region.loop_mode
-                        },
+                        mode: region_loop.mode,
                         offset: convert_sample_index(
                             region.offset,
                             sample_rate,
                             stream_params.sample_rate,
                         ),
-                        start: convert_sample_index(
-                            region.loop_start,
-                            sample_rate,
-                            stream_params.sample_rate,
-                        ),
-                        end: convert_sample_index(
-                            region.loop_end,
-                            sample_rate,
-                            stream_params.sample_rate,
-                        ),
+                        start: region_loop.start,
+                        end: region_loop.end,
                         stop: None,
                         // MOVE FORK / Phase 8: SFZ `loop_crossfade` is
                         // in seconds — multiply by output rate, not the
@@ -1489,5 +1524,153 @@ impl SoundfontBase for SampleSoundfont {
             .unwrap_or(&empty);
 
         get(key, vel, instrument, self.stream_params())
+    }
+}
+
+/// MOVE FORK / 2026-12-15: embedded sample loops through the whole SFZ
+/// load -- parse, file read, defaults, frame conversion, head sizing --
+/// checked on the LoopParams the spawners get.
+#[cfg(test)]
+mod embedded_loop_tests {
+    use super::sample_loop::tests::wav_with_loop;
+    use super::*;
+    use std::path::Path;
+    use xsynth_soundfonts::sfz::ResolvedLoop;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("xsynth-emb-loop-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(dir.join("s")).unwrap();
+        dir
+    }
+
+    /// Mono 16-bit WAV whose header declares sample rate `rate`.
+    fn write_wav(path: &Path, rate: u32, frames: u32, lp: Option<(u32, u32)>) {
+        let mut b = wav_with_loop(frames, lp);
+        b[24..28].copy_from_slice(&rate.to_le_bytes());
+        b[28..32].copy_from_slice(&(rate * 2).to_le_bytes());
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Load `sfz` at 44.1 kHz stereo; LoopParams of key 60 / vel 100.
+    fn loop_params_at(dir: &Path, sfz: &str) -> (LoopMode, u32, u32, usize) {
+        let sfz_path = dir.join("i.sfz");
+        std::fs::write(&sfz_path, sfz).unwrap();
+        let sf = SampleSoundfont::new_sfz(
+            &sfz_path,
+            AudioStreamParams::new(44100, ChannelCount::Stereo),
+            SoundfontInitOptions::default(),
+        )
+        .unwrap();
+        let sp = &sf.instruments[0].spawner_params_list[key_vel_to_index(60, 100)][0];
+        let lp = &sp.loop_params;
+        #[cfg(unix)]
+        let head_len = match &sp.sample {
+            SampleSource::Streamed { head, .. } => head[0].len(),
+            SampleSource::Heap(_) => 0,
+        };
+        #[cfg(not(unix))]
+        let head_len = 0;
+        (lp.mode, lp.start, lp.end, head_len)
+    }
+
+    #[test]
+    fn embedded_wav_loop_becomes_loop_params() {
+        let dir = temp_dir("wav");
+        write_wav(&dir.join("s/a.wav"), 44100, 2000, Some((71, 1822)));
+        let got = loop_params_at(&dir, "<region> sample=s/a.wav key=60\n");
+        assert_eq!((got.0, got.1, got.2), (LoopMode::LoopContinuous, 71, 1822));
+        // Explicit no_loop at <global> wins.
+        let got = loop_params_at(&dir, "<global> loop_mode=no_loop\n<region> sample=s/a.wav key=60\n");
+        assert_eq!(got.0, LoopMode::NoLoop);
+        // Explicit points beat the file's; the region stays as before.
+        let got = loop_params_at(
+            &dir,
+            "<region> sample=s/a.wav key=60 loop_mode=loop_continuous loop_start=10 loop_end=20\n",
+        );
+        assert_eq!((got.0, got.1, got.2), (LoopMode::LoopContinuous, 10, 20));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sample_without_embedded_loop_is_unchanged() {
+        let dir = temp_dir("noloop");
+        write_wav(&dir.join("s/a.wav"), 44100, 2000, None);
+        let got = loop_params_at(&dir, "<region> sample=s/a.wav key=60\n");
+        assert_eq!((got.0, got.1, got.2), (LoopMode::NoLoop, 0, 0));
+        // Points with no mode and no file loop: no loop, as before.
+        let got = loop_params_at(&dir, "<region> sample=s/a.wav key=60 loop_start=0 loop_end=900\n");
+        assert_eq!(got.0, LoopMode::NoLoop);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A direct-streamed WAV at a foreign rate is indexed in its own
+    /// frames, so the embedded loop must stay in them (EMU Proteus WAVs
+    /// run at 20-44 kHz). And the resident head must cover the loop.
+    #[cfg(unix)]
+    #[test]
+    fn embedded_loop_stays_in_streamed_source_frames_and_head_covers_it() {
+        let dir = temp_dir("rate");
+        // Long enough that the loop end is past HEAD_FRAMES.
+        let frames = streaming::HEAD_FRAMES as u32 + 20_000;
+        let end = frames - 10;
+        write_wav(&dir.join("s/a.wav"), 33380, frames, Some((71, end)));
+        let (mode, start, got_end, head_len) =
+            loop_params_at(&dir, "<region> sample=s/a.wav key=60\n");
+        assert_eq!((mode, start, got_end), (LoopMode::LoopContinuous, 71, end));
+        assert!(head_len > end as usize, "head {head_len} must cover loop end {end}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A 24-bit WAV can't stream direct, so it loads through the `.x44c`
+    /// cache, resampled to the output rate. The loop is still read from
+    /// the WAV and lands in the cache's frames.
+    #[cfg(unix)]
+    #[test]
+    fn embedded_loop_through_x44c_cache_is_in_cache_frames() {
+        let dir = temp_dir("cache");
+        let wav = dir.join("s/a.wav");
+        let mut b = wav_with_loop(3000, Some((100, 1000)));
+        // Rewrite the fmt chunk as 22050 Hz mono 24-bit; the data chunk
+        // (6000 bytes) then holds 2000 frames.
+        b[24..28].copy_from_slice(&22050u32.to_le_bytes());
+        b[28..32].copy_from_slice(&(22050u32 * 3).to_le_bytes());
+        b[32..34].copy_from_slice(&3u16.to_le_bytes());
+        b[34..36].copy_from_slice(&24u16.to_le_bytes());
+        std::fs::write(&wav, b).unwrap();
+        let (mode, start, end, _) = loop_params_at(&dir, "<region> sample=s/a.wav key=60\n");
+        assert!(dir.join("s/a.wav.x44c").exists(), "expected the cache path");
+        assert_eq!((mode, start, end), (LoopMode::LoopContinuous, 200, 2000));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn region_loop_frames_conversion() {
+        let sfz = ResolvedLoop { mode: LoopMode::LoopContinuous, start: 100, end: 200, from_embedded: false };
+        // SFZ-set loops: historical source -> output rate conversion.
+        assert_eq!(
+            region_loop_frames(&sfz, 22050, 22050, Some(1000), 44100),
+            RegionLoopFrames { mode: LoopMode::LoopContinuous, start: 200, end: 400 }
+        );
+        let same = ResolvedLoop { start: 5, end: 5, ..sfz };
+        assert_eq!(region_loop_frames(&same, 44100, 44100, None, 44100).mode, LoopMode::NoLoop);
+        // Embedded loops: converted to the buffer's rate, end clamped.
+        let emb = ResolvedLoop { from_embedded: true, ..sfz };
+        assert_eq!(
+            region_loop_frames(&emb, 22050, 22050, Some(1000), 44100),
+            RegionLoopFrames { mode: LoopMode::LoopContinuous, start: 100, end: 200 }
+        );
+        assert_eq!(
+            region_loop_frames(&emb, 22050, 44100, Some(300), 44100),
+            RegionLoopFrames { mode: LoopMode::LoopContinuous, start: 200, end: 299 }
+        );
+        assert_eq!(
+            region_loop_frames(&emb, 44100, 44100, Some(50), 44100).mode,
+            LoopMode::NoLoop
+        );
     }
 }
